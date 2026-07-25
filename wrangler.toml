@@ -1,0 +1,15 @@
+name = "wvic-data-collector"
+main = "src/index.js"
+compatibility_date = "2024-11-01"
+
+# Runs every 15 minutes, UTC -- catches WVIC publishing a new hourly
+# reading soon after it goes up, rather than waiting a full hour.
+[triggers]
+crons = ["*/15 * * * *"]
+
+# Create this namespace first with:
+#   wrangler kv namespace create WVIC_DATA
+# then paste the id it prints below.
+[[kv_namespaces]]
+binding = "WVIC_DATA"
+id = "e5312f6c97a94247a5be2181335b27d8"
