@@ -6,6 +6,11 @@
  * into a Cloudflare KV namespace (binding: WVIC_DATA), one JSON array per
  * dam, keyed as "readings:rice" / "readings:willow".
  *
+ * Also collects WVIC's once-a-day (7 AM Central) records into
+ * "daily:rice" / "daily:willow" (storage volume, precipitation, gates,
+ * tailwater, ...) and "daily:merrill" (Wisconsin River flow vs. the target
+ * WVIC runs the reservoirs to meet). See DAILY_SOURCES for the fields.
+ *
  * Data comes from the public JSON API (Delft-FEWS PI web service) that
  * WVIC's own reservoir pages use to draw their "Hourly Data" tables, e.g.
  * https://wvic.com/reservoir/rice#hourly-data. If this breaks, look at
@@ -38,6 +43,52 @@ const FLOW_PARAM = "Q.out"; // gate flow, cfs
 // dates). Only matters when backfilling; real zeros after this are kept.
 const HOURLY_FLOW_VALID_FROM = "2026-12-21T02:00:00";
 
+// Once-a-day records. Each field names the API series it comes from: the
+// parameter, the module, and (where a parameter has several series) a
+// qualifier that picks one out.
+const DAILY_SOURCES = {
+  rice: { location_id: "RIC", fields: dailyDamFields("RIC", 2) },
+  willow: { location_id: "WOW", fields: dailyDamFields("WOW", 3) },
+  merrill: {
+    location_id: "MER",
+    fields: {
+      flow_cfs: { param: "Q.obs", module: "Preprocess_USGS", qualifier: "Average Daily" },
+      flow_7day_mean_cfs: { param: "Q.obs", module: "Preprocess_USGS", qualifier: "7-day Mean Flow" },
+      target_cfs: { param: "Q.out", module: "Target_Flow_Bounds", qualifier: "Official" },
+      target_lower_cfs: { param: "Q.out", module: "Target_Flow_Bounds", qualifier: "Lower" },
+      target_upper_cfs: { param: "Q.out", module: "Target_Flow_Bounds", qualifier: "Upper" },
+    },
+  },
+};
+
+function dailyDamFields(locationId, gateCount) {
+  const observed = "DamTender_Transform"; // read at the dam by WVIC staff
+  const calculated = `Import_${locationId}_sim_daily`;
+  const fields = {
+    head_level: { param: "HW", module: observed }, // ft NGVD 1929
+    tailwater_level: { param: "TW", module: observed }, // ft NGVD 1929
+    storage_mcf: { param: "Res.vol", module: calculated }, // million cubic ft
+    outflow_cfs: { param: "Q.out", module: calculated },
+    precip_in: { param: "P.obs", module: observed, convert: mmToInches },
+    // WVIC's own measure for balancing storage between reservoirs; they
+    // release less from reservoirs whose index is low relative to others.
+    index_level: { param: "Index", module: calculated },
+  };
+  for (let gate = 1; gate <= gateCount; gate++) {
+    const qualifier = `Gate_${gate}`;
+    fields[`gate_${gate}_opening_in`] = { param: "NO", module: observed, qualifier };
+    fields[`gate_${gate}_flow_cfs`] = { param: "QU", module: calculated, qualifier };
+  }
+  return fields;
+}
+
+function mmToInches(mm) {
+  return Math.round((mm / 25.4) * 100) / 100;
+}
+
+// How far back each daily run looks, to pick up late entries and corrections.
+const DAILY_LOOKBACK_DAYS = 7;
+
 const FETCH_TIMEOUT_MS = 30_000;
 
 // ---------------------------------------------------------------
@@ -46,15 +97,8 @@ const FETCH_TIMEOUT_MS = 30_000;
 
 // With no time range given, the API returns roughly the last 24 hours.
 // Pass `days` to reach further back (used for backfilling after an outage).
-function buildDataUrl(locationId, days) {
-  const params = new URLSearchParams([
-    ["locationIds", locationId],
-    ["parameterIds", HEAD_PARAM],
-    ["moduleInstanceIds", "Preprocess_Instrumentation"],
-    ["parameterIds", FLOW_PARAM],
-    ["moduleInstanceIds", `Import_${locationId}_sim`],
-    ["documentFormat", "PI_JSON"],
-  ]);
+function buildApiUrl(query, days) {
+  const params = new URLSearchParams([...query, ["documentFormat", "PI_JSON"]]);
   if (days) {
     const isoSeconds = (ms) => new Date(ms).toISOString().replace(/\.\d+Z$/, "Z");
     const now = Date.now();
@@ -62,6 +106,27 @@ function buildDataUrl(locationId, days) {
     params.set("endTime", isoSeconds(now));
   }
   return `${FEWS_URL}?${params}`;
+}
+
+function buildHourlyUrl(locationId, days) {
+  return buildApiUrl(
+    [
+      ["locationIds", locationId],
+      ["parameterIds", HEAD_PARAM],
+      ["moduleInstanceIds", "Preprocess_Instrumentation"],
+      ["parameterIds", FLOW_PARAM],
+      ["moduleInstanceIds", `Import_${locationId}_sim`],
+    ],
+    days
+  );
+}
+
+function buildDailyUrl({ location_id, fields }, days) {
+  const modules = new Set(Object.values(fields).map((f) => f.module));
+  return buildApiUrl(
+    [["locationIds", location_id], ...[...modules].map((m) => ["moduleInstanceIds", m])],
+    days
+  );
 }
 
 async function fetchTimeSeries(url) {
@@ -102,6 +167,15 @@ function toSiteDatetime(date, time) {
   return `${parts.month}/${parts.day}/${parts.year} ${parts.hour}:${parts.minute}`;
 }
 
+// Flag 8 = missing/unreliable; WVIC's own pages skip these too.
+function validEvents({ header, events = [] }) {
+  const missing = Number(header.missVal);
+  return events.filter(
+    ({ value, flag }) =>
+      String(flag) !== "8" && Number.isFinite(parseFloat(value)) && Number(value) !== missing
+  );
+}
+
 // Joins the head level and gate flow series into one reading per hour.
 function readingsFromTimeSeries(timeSeries, locationId) {
   const byDatetime = new Map();
@@ -115,11 +189,7 @@ function readingsFromTimeSeries(timeSeries, locationId) {
     );
     if (!series) throw new Error(`No ${param} series for ${locationId} in WVIC API response`);
 
-    const missing = Number(series.header.missVal);
-    for (const { date, time, value, flag } of series.events || []) {
-      // Flag 8 = missing/unreliable; WVIC's own page skips these too.
-      if (String(flag) === "8" || Number(value) === missing) continue;
-      if (
+    for (const { date, time, value } of validEvents(series)) {      if (
         param === FLOW_PARAM &&
         Number(value) === 0 &&
         `${date}T${time}` < HOURLY_FLOW_VALID_FROM
@@ -136,6 +206,30 @@ function readingsFromTimeSeries(timeSeries, locationId) {
   }
 
   return Array.from(byDatetime.values());
+}
+
+// Joins a location's daily series into one row per date (YYYY-MM-DD).
+// Fields WVIC hasn't reported for a date are left out of that row.
+function dailyRowsFromTimeSeries(timeSeries, { location_id, fields }) {
+  const byDate = new Map();
+
+  for (const [field, { param, module, qualifier, convert }] of Object.entries(fields)) {
+    const series = timeSeries.find(
+      ({ header: h }) =>
+        h.locationId === location_id &&
+        h.parameterId === param &&
+        h.moduleInstanceId === module &&
+        (!qualifier || (h.qualifierId || []).includes(qualifier))
+    );
+    if (!series) throw new Error(`No ${field} series for ${location_id} in WVIC API response`);
+
+    for (const { date, value } of validEvents(series)) {
+      if (!byDate.has(date)) byDate.set(date, { date });
+      byDate.get(date)[field] = convert ? convert(Number(value)) : Number(value);
+    }
+  }
+
+  return Array.from(byDate.values());
 }
 
 // ---------------------------------------------------------------
@@ -202,13 +296,39 @@ async function upsertReadings(env, damKey, readings, maxElevationFt, collectTime
   return { added, updated, total: merged.length };
 }
 
+async function upsertDaily(env, key, rows) {
+  const kvKey = `daily:${key}`;
+  const existing = JSON.parse((await env.WVIC_DATA.get(kvKey)) || "[]");
+  const byDate = new Map(existing.map((r) => [r.date, r]));
+
+  let added = 0;
+  let updated = 0;
+
+  for (const row of rows) {
+    const prev = byDate.get(row.date);
+    // Merging keeps stored fields that are missing from this response.
+    const next = { ...prev, ...row };
+    if (!prev) added++;
+    else if (Object.keys(next).some((f) => next[f] !== prev[f])) updated++;
+    byDate.set(row.date, next);
+  }
+
+  // These change about once a day but are checked every run, so only
+  // spend a KV write when something is actually different.
+  if (added || updated) {
+    const merged = Array.from(byDate.values()).sort((a, b) => (a.date < b.date ? -1 : 1));
+    await env.WVIC_DATA.put(kvKey, JSON.stringify(merged));
+  }
+  return { added, updated, total: byDate.size };
+}
+
 // ---------------------------------------------------------------
 // Orchestration
 // ---------------------------------------------------------------
 
 async function collectDam(env, key, days) {
   const dam = DAMS[key];
-  const url = buildDataUrl(dam.location_id, days);
+  const url = buildHourlyUrl(dam.location_id, days);
   const timeSeries = await fetchTimeSeries(url);
   const readings = readingsFromTimeSeries(timeSeries, dam.location_id);
 
@@ -231,17 +351,32 @@ async function collectDam(env, key, days) {
   return { dam: key, ...result };
 }
 
+async function collectDaily(env, key, days = DAILY_LOOKBACK_DAYS) {
+  const source = DAILY_SOURCES[key];
+  const url = buildDailyUrl(source, days);
+  const rows = dailyRowsFromTimeSeries(await fetchTimeSeries(url), source);
+  return { daily: key, ...(await upsertDaily(env, key, rows)) };
+}
+
 async function collectAll(env, days) {
+  const jobs = [
+    ...Object.keys(DAMS).map((key) => [{ dam: key }, () => collectDam(env, key, days)]),
+    ...Object.keys(DAILY_SOURCES).map((key) => [{ daily: key }, () => collectDaily(env, key, days)]),
+  ];
+
   const results = [];
-  for (const key of Object.keys(DAMS)) {
+  for (const [label, run] of jobs) {
+    // One failing source shouldn't stop the others.
     try {
-      results.push(await collectDam(env, key, days));
+      results.push(await run());
     } catch (err) {
-      results.push({
-        dam: key,
+      const failure = {
+        ...label,
         error: String(err && err.message ? err.message : err),
         diagnostics: err && err.diagnostics ? err.diagnostics : undefined,
-      });
+      };
+      console.error("Collection failed:", JSON.stringify(failure));
+      results.push(failure);
     }
   }
   return results;
