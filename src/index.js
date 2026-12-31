@@ -11,6 +11,15 @@
  * tailwater, ...) and "daily:merrill" (Wisconsin River flow vs. the target
  * WVIC runs the reservoirs to meet). See DAILY_SOURCES for the fields.
  *
+ * For the website's seasonal conditions, every few hours it also collects:
+ *   "daily:weather"     past daily average air temperatures (Open-Meteo)
+ *   "forecast:weather"  the coming week's temperatures and wind (Open-Meteo)
+ *   "daily:snow"        snow measured at the National Weather Service's
+ *                       observer station at Rice Reservoir (via RCC ACIS)
+ * Open-Meteo is free for non-commercial use, with credit:
+ * https://open-meteo.com. Its snowfall is modeled and was well off the
+ * station's measurements in Dec 2026, so it isn't used for snow.
+ *
  * Data comes from the public JSON API (Delft-FEWS PI web service) that
  * WVIC's own reservoir pages use to draw their "Hourly Data" tables, e.g.
  * https://wvic.com/reservoir/rice#hourly-data. If this breaks, look at
@@ -89,6 +98,17 @@ function mmToInches(mm) {
 // How far back each daily run looks, to pick up late entries and corrections.
 const DAILY_LOOKBACK_DAYS = 7;
 
+const WEATHER_URL = "https://api.open-meteo.com/v1/forecast";
+const WEATHER_LOCATION = { latitude: 45.54, longitude: -89.75 }; // Rice, the lake most visitors follow
+const WEATHER_MAX_DAYS = 92; // the most history this API offers
+const FORECAST_DAYS = 8; // today and the 7 days after it
+
+const SNOW_URL = "https://data.rcc-acis.org/StnData";
+const SNOW_STATION = "USC00477142"; // Rice Reservoir Tomahawk
+
+// WVIC is checked every run; these change slowly, so check them less often.
+const CONDITIONS_INTERVAL_MS = 3 * 60 * 60 * 1000;
+
 const FETCH_TIMEOUT_MS = 30_000;
 
 // ---------------------------------------------------------------
@@ -130,13 +150,17 @@ function buildDailyUrl({ location_id, fields }, days) {
 }
 
 async function fetchTimeSeries(url) {
-  const res = await fetch(url, { signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
+  return (await fetchJson(url, "WVIC API")).timeSeries || [];
+}
+
+async function fetchJson(url, source, options = {}) {
+  const res = await fetch(url, { ...options, signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
   const body = await res.text();
   try {
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    return JSON.parse(body).timeSeries || [];
+    return JSON.parse(body);
   } catch (cause) {
-    const err = new Error(`Bad response from WVIC API: ${cause.message}`);
+    const err = new Error(`Bad response from ${source}: ${cause.message}`);
     err.diagnostics = { url, status: res.status, bodySnippet: body.slice(0, 600) };
     throw err;
   }
@@ -165,6 +189,13 @@ function toSiteDatetime(date, time) {
     parts[type] = value;
   }
   return `${parts.month}/${parts.day}/${parts.year} ${parts.hour}:${parts.minute}`;
+}
+
+// The Central calendar date (YYYY-MM-DD) at a given moment.
+function centralDate(ms) {
+  const [date, time] = new Date(ms).toISOString().split(/[T.]/);
+  const [month, day, year] = toSiteDatetime(date, time).split(" ")[0].split("/");
+  return `${year}-${month}-${day}`;
 }
 
 // Flag 8 = missing/unreliable; WVIC's own pages skip these too.
@@ -358,10 +389,84 @@ async function collectDaily(env, key, days = DAILY_LOOKBACK_DAYS) {
   return { daily: key, ...(await upsertDaily(env, key, rows)) };
 }
 
+// Runs a conditions collector if it's due. Manual backfills always run.
+async function collectIfDue(env, key, days, collect) {
+  const syncKey = `last_synced:${key}`;
+  const last = Date.parse((await env.WVIC_DATA.get(syncKey)) || "");
+  if (!days && Date.now() - last < CONDITIONS_INTERVAL_MS) {
+    return { daily: key, skipped: "checked recently" };
+  }
+  const result = await collect(env, days);
+  await env.WVIC_DATA.put(syncKey, new Date().toISOString());
+  return { daily: key, ...result };
+}
+
+// Finished days go into the daily history; today onward is the forecast.
+// The first run reaches back as far as the API allows.
+async function collectWeather(env, days) {
+  const isFirstRun = !(await env.WVIC_DATA.get("daily:weather"));
+  const params = new URLSearchParams({
+    ...WEATHER_LOCATION,
+    daily: "temperature_2m_mean,wind_speed_10m_max,wind_gusts_10m_max,wind_direction_10m_dominant",
+    temperature_unit: "fahrenheit",
+    wind_speed_unit: "mph",
+    timezone: "America/Chicago",
+    past_days: isFirstRun ? WEATHER_MAX_DAYS : days || DAILY_LOOKBACK_DAYS,
+    forecast_days: FORECAST_DAYS,
+  });
+  const { daily } = await fetchJson(`${WEATHER_URL}?${params}`, "Open-Meteo");
+  if (!daily?.time || !daily.temperature_2m_mean) throw new Error("No daily temperatures in Open-Meteo response");
+
+  const today = centralDate(Date.now());
+  const rows = daily.time.map((date, i) => ({
+    date,
+    avg_temp_f: daily.temperature_2m_mean[i],
+    wind_max_mph: daily.wind_speed_10m_max?.[i],
+    wind_gust_mph: daily.wind_gusts_10m_max?.[i],
+    wind_from_deg: daily.wind_direction_10m_dominant?.[i],
+  }));
+  const history = rows
+    .filter((r) => r.date < today && Number.isFinite(r.avg_temp_f))
+    .map(({ date, avg_temp_f }) => ({ date, avg_temp_f }));
+
+  const result = await upsertDaily(env, "weather", history);
+  await env.WVIC_DATA.put("forecast:weather", JSON.stringify(rows.filter((r) => r.date >= today)));
+  return result;
+}
+
+// Each day's reading is taken in the morning and covers the 24 hours before.
+async function collectSnow(env, days = DAILY_LOOKBACK_DAYS) {
+  const dayMs = 24 * 60 * 60 * 1000;
+  const { data } = await fetchJson(SNOW_URL, "RCC ACIS", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      sid: SNOW_STATION,
+      sdate: centralDate(Date.now() - days * dayMs),
+      edate: centralDate(Date.now()),
+      elems: ["snow", "snwd"],
+    }),
+  });
+  if (!Array.isArray(data)) throw new Error("No snow data in RCC ACIS response");
+
+  // "M" means not reported; "T" is a trace, too little to measure.
+  const toInches = (v) => (v === "T" ? 0 : parseFloat(v));
+  const rows = [];
+  for (const [date, snowfall, depth] of data) {
+    const row = { date };
+    if (Number.isFinite(toInches(snowfall))) row.snowfall_in = toInches(snowfall);
+    if (Number.isFinite(toInches(depth))) row.depth_in = toInches(depth);
+    if (Object.keys(row).length > 1) rows.push(row);
+  }
+  return upsertDaily(env, "snow", rows);
+}
+
 async function collectAll(env, days) {
   const jobs = [
     ...Object.keys(DAMS).map((key) => [{ dam: key }, () => collectDam(env, key, days)]),
     ...Object.keys(DAILY_SOURCES).map((key) => [{ daily: key }, () => collectDaily(env, key, days)]),
+    [{ daily: "weather" }, () => collectIfDue(env, "weather", days, collectWeather)],
+    [{ daily: "snow" }, () => collectIfDue(env, "snow", days, collectSnow)],
   ];
 
   const results = [];
